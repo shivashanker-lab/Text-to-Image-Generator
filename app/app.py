@@ -1,48 +1,48 @@
 from __future__ import annotations
 
-import base64
-from io import BytesIO
-from pathlib import Path
 import time
 import traceback
+from io import BytesIO
+from pathlib import Path
+from urllib.parse import quote
 
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
-import torch
 from PIL import Image
 
-from app.services.model_service import ModelService
-
-
 # ============================================================
-# PROJECT PATHS
+# PATHS
 # ============================================================
 
 APP_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = APP_DIR.parent
 
-OUTPUTS_DIR = PROJECT_ROOT / "outputs"
-COMPARISON_DIR = OUTPUTS_DIR / "comparisons"
 
+def _find_comparison_dir() -> Path:
+    for base in (PROJECT_ROOT, APP_DIR):
+        candidate = base / "outputs" / "comparisons"
+        if candidate.is_dir():
+            return candidate
+    return PROJECT_ROOT / "outputs" / "comparisons"
+
+
+COMPARISON_DIR = _find_comparison_dir()
 
 # ============================================================
-# APPLICATION SETTINGS
+# SETTINGS
 # ============================================================
 
 APP_TITLE = "Text-to-Image Studio"
 APP_ICON = "🖼️"
 
-DEFAULT_PROMPT = (
-    "A cinematic blue tree in a peaceful forest at sunset"
-)
+DEFAULT_PROMPT = "A cinematic blue tree in a peaceful forest at sunset"
 
 DEFAULT_NEGATIVE_PROMPT = (
-    "low quality, worst quality, blurry, out of focus, "
-    "soft focus, noisy, grainy, jpeg artifacts, distorted, "
-    "deformed, bad anatomy, extra fingers, extra limbs, "
-    "duplicate objects, malformed hands, cropped, "
-    "watermark, text, logo, oversaturated"
+    "low quality, worst quality, blurry, out of focus, noisy, grainy, "
+    "jpeg artifacts, distorted, deformed, bad anatomy, extra fingers, "
+    "extra limbs, cropped, watermark, text, logo, oversaturated"
 )
 
 EXAMPLE_PROMPTS = [
@@ -53,10 +53,30 @@ EXAMPLE_PROMPTS = [
     "A detailed mountain landscape at sunrise",
 ]
 
+# Hosted models (Hugging Face Inference). You can change these IDs.
+# "steps": None -> user slider is used. A number -> fixed value for that model.
+MODEL_OPTIONS = {
+    "FLUX.1 schnell (fast)": {
+        "id": "black-forest-labs/FLUX.1-schnell",
+        "negative": False,
+        "guidance": False,
+        "steps": 4,
+    },
+    "Stable Diffusion XL": {
+        "id": "stabilityai/stable-diffusion-xl-base-1.0",
+        "negative": True,
+        "guidance": True,
+        "steps": None,
+    },
+}
 
-# ============================================================
-# PAGE CONFIGURATION
-# ============================================================
+BACKENDS = [
+    "Hugging Face (needs token)",
+    "Pollinations (free, no key)",
+]
+
+COOLDOWN_SECONDS = 20       # wait between generations per visitor
+MAX_PER_SESSION = 25        # protects your quota from one visitor
 
 st.set_page_config(
     page_title=APP_TITLE,
@@ -65,71 +85,45 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+st.markdown(
+    """
+    <style>
+    .app-title {font-size: 2.7rem; font-weight: 750;
+        letter-spacing: -0.035em; margin-bottom: 0.15rem;}
+    .app-subtitle {color: #707070; font-size: 1.05rem; margin-bottom: 1.25rem;}
+    .sidebar-heading {font-size: 0.82rem; font-weight: 650;
+        text-transform: uppercase; letter-spacing: 0.08em; opacity: 0.58;
+        margin-top: 0.7rem; margin-bottom: 0.5rem;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 # ============================================================
-# MODEL SERVICE
+# HELPERS
 # ============================================================
 
-@st.cache_resource
-def get_model_service() -> ModelService:
-    return ModelService()
 
-
-# ============================================================
-# IMAGE HELPERS
-# ============================================================
-
-def image_to_png_bytes(
-    image: Image.Image,
-) -> bytes:
-
+def image_to_png_bytes(image: Image.Image) -> bytes:
     buffer = BytesIO()
-
-    image.save(
-        buffer,
-        format="PNG",
-    )
-
+    image.save(buffer, format="PNG")
     return buffer.getvalue()
 
 
-def image_to_base64(
-    image: Image.Image,
-) -> str:
+def get_secret(name: str, default: str = "") -> str:
+    try:
+        return str(st.secrets.get(name, default))
+    except Exception:
+        return default
 
-    return base64.b64encode(
-        image_to_png_bytes(image)
-    ).decode("utf-8")
-
-
-def normalize_image(
-    image,
-) -> Image.Image:
-
-    if isinstance(image, Image.Image):
-
-        return image
-
-    return Image.fromarray(
-        np.asarray(image)
-    )
-
-
-# ============================================================
-# SESSION STATE
-# ============================================================
 
 def initialize_session():
-
-    if "current_page" not in st.session_state:
-
-        st.session_state[
-            "current_page"
-        ] = "converter"
+    st.session_state.setdefault("current_page", "converter")
+    st.session_state.setdefault("last_call", 0.0)
+    st.session_state.setdefault("call_count", 0)
 
 
 def clear_generated_result():
-
     for key in [
         "generated_image",
         "generation_details",
@@ -137,851 +131,323 @@ def clear_generated_result():
         "generation_mode",
         "generation_prompt",
     ]:
+        st.session_state.pop(key, None)
 
-        st.session_state.pop(
-            key,
-            None,
-        )
+
+class GenerationError(Exception):
+    """Error with a message that is safe to show to visitors."""
 
 
 # ============================================================
-# MODE CONFIGURATION
+# IMAGE BACKENDS
 # ============================================================
 
-def get_mode_configuration(
-    selected_mode: str,
-):
 
-    if selected_mode == "Realistic Studio":
-
-        return (
-            "realistic",
-            "Stable Diffusion",
-            (
-                "General-purpose high-quality image "
-                "generation."
-            ),
+def generate_huggingface(prompt, negative_prompt, steps, guidance, seed, model_cfg):
+    token = get_secret("HF_TOKEN")
+    if not token:
+        raise GenerationError(
+            "HF_TOKEN is missing. Add it in Manage app > Settings > Secrets, "
+            "or switch the backend to Pollinations."
         )
 
-    if selected_mode == "Internship Fine-Tuned":
+    from huggingface_hub import InferenceClient
 
-        return (
-            "internship_lora",
-            "Stable Diffusion + LoRA",
-            (
-                "Your internship fine-tuned Stable "
-                "Diffusion pipeline."
-            ),
-        )
+    client = InferenceClient(token=token, timeout=120)
 
-    return (
-        "research",
-        "BERT + Conditional GAN",
-        (
-            "Experimental text-conditioned research "
-            "pipeline."
-        ),
+    kwargs = {"model": model_cfg["id"], "seed": int(seed)}
+    kwargs["num_inference_steps"] = (
+        model_cfg["steps"] if model_cfg["steps"] is not None else int(steps)
+    )
+    if model_cfg["guidance"]:
+        kwargs["guidance_scale"] = float(guidance)
+    if model_cfg["negative"] and negative_prompt:
+        kwargs["negative_prompt"] = negative_prompt
+
+    last_error = None
+    for attempt in range(3):
+        try:
+            return client.text_to_image(prompt, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            text = str(exc).lower()
+            if "429" in text or "too many" in text or "rate" in text:
+                time.sleep(8 * (attempt + 1))
+                continue
+            if "503" in text or "loading" in text or "timeout" in text:
+                time.sleep(10 * (attempt + 1))
+                continue
+            if "402" in text or "credit" in text or "quota" in text:
+                raise GenerationError(
+                    "The monthly free quota of the Hugging Face token is used up. "
+                    "Try the Pollinations backend or come back later."
+                ) from exc
+            if "401" in text or "403" in text or "unauthorized" in text:
+                raise GenerationError(
+                    "Hugging Face rejected the token. Check HF_TOKEN in Secrets "
+                    "(it needs permission to call Inference Providers)."
+                ) from exc
+            raise GenerationError(f"Hugging Face error: {str(exc)[:300]}") from exc
+
+    raise GenerationError(
+        "The service is busy (rate limited). Please wait a minute and try again."
+    ) from last_error
+
+
+def generate_pollinations(prompt, seed):
+    url = f"https://image.pollinations.ai/prompt/{quote(prompt)}"
+    params = {
+        "width": 768,
+        "height": 768,
+        "seed": int(seed),
+        "nologo": "true",
+        "model": "flux",
+    }
+    headers = {}
+    key = get_secret("POLLINATIONS_KEY")
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+
+    last_status = None
+    for attempt in range(3):
+        try:
+            r = requests.get(url, params=params, headers=headers, timeout=120)
+        except requests.RequestException as exc:
+            raise GenerationError(f"Could not reach Pollinations: {exc}") from exc
+
+        last_status = r.status_code
+        if r.status_code == 200 and r.headers.get("content-type", "").startswith("image"):
+            return Image.open(BytesIO(r.content))
+        if r.status_code in (429, 502, 503, 504):
+            time.sleep(8 * (attempt + 1))
+            continue
+        raise GenerationError(f"Pollinations returned status {r.status_code}.")
+
+    raise GenerationError(
+        f"Pollinations is busy (status {last_status}). Try again in a minute."
+    )
+
+
+def generate_image(prompt, negative_prompt, steps, guidance, seed, backend, model_name):
+    if backend.startswith("Hugging Face"):
+        cfg = MODEL_OPTIONS[model_name]
+        image = generate_huggingface(prompt, negative_prompt, steps, guidance, seed, cfg)
+        used_steps = cfg["steps"] if cfg["steps"] is not None else steps
+        used_guidance = guidance if cfg["guidance"] else None
+        label = model_name
+    else:
+        image = generate_pollinations(prompt, seed)
+        used_steps, used_guidance, label = None, None, "Pollinations (flux)"
+
+    return {
+        "image": image,
+        "seed": seed,
+        "steps": used_steps,
+        "guidance_scale": used_guidance,
+        "device": f"Cloud API - {label}",
+        "lora_active": False,
+    }
+
+
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=50)
+def cached_generate(prompt, negative_prompt, steps, guidance, seed, backend, model_name):
+    """Same inputs => no new API call, so your quota is not wasted."""
+    return generate_image(
+        prompt, negative_prompt, steps, guidance, seed, backend, model_name
     )
 
 
 # ============================================================
-# CUSTOM DESIGN
+# SIDEBAR
 # ============================================================
 
-st.markdown(
-    """
-    <style>
 
-    .app-title {
-        font-size: 2.7rem;
-        font-weight: 750;
-        letter-spacing: -0.035em;
-        margin-bottom: 0.15rem;
-    }
-
-    .app-subtitle {
-        color: #707070;
-        font-size: 1.05rem;
-        margin-bottom: 1.25rem;
-    }
-
-    .sidebar-heading {
-        font-size: 0.82rem;
-        font-weight: 650;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-        opacity: 0.58;
-        margin-top: 0.7rem;
-        margin-bottom: 0.5rem;
-    }
-
-    .generation-overlay {
-        position: relative;
-        width: 100%;
-        overflow: hidden;
-        border-radius: 14px;
-        margin-top: 0.7rem;
-        margin-bottom: 0.7rem;
-        border: 1px solid rgba(128,128,128,0.2);
-    }
-
-    .generation-overlay img {
-        display: block;
-        width: 100%;
-        opacity: 0.32;
-        filter: saturate(0.65);
-    }
-
-    .generation-overlay-label {
-        position: absolute;
-        top: 50%;
-        left: 50%;
-        transform: translate(-50%, -50%);
-        padding: 0.7rem 1rem;
-        border-radius: 999px;
-        background: rgba(0,0,0,0.72);
-        color: white;
-        font-size: 0.95rem;
-        font-weight: 600;
-        white-space: nowrap;
-    }
-
-    .quality-note {
-        font-size: 0.86rem;
-        opacity: 0.68;
-        margin-top: 0.25rem;
-    }
-
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+def nav_button(label: str, page: str):
+    active = st.session_state["current_page"] == page
+    if st.button(label, width="stretch", type="primary" if active else "secondary"):
+        st.session_state["current_page"] = page
+        st.rerun()
 
 
-# ============================================================
-# FADED PREVIOUS IMAGE
-# ============================================================
-
-def show_generating_preview(
-    placeholder,
-    image: Image.Image,
-):
-
-    encoded = image_to_base64(
-        image
-    )
-
-    placeholder.markdown(
-        f"""
-        <div class="generation-overlay">
-            <img src="data:image/png;base64,{encoded}">
-            <div class="generation-overlay-label">
-                ✨ Creating your new image...
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-# ============================================================
-# SIDEBAR NAVIGATION
-# ============================================================
-
-def render_sidebar(
-    service: ModelService,
-):
-
+def render_sidebar():
     with st.sidebar:
-
-        st.markdown(
-            "## 🖼️ Text-to-Image"
-        )
-
-        st.caption(
-            "Internship Project • Phase 7"
-        )
-
+        st.markdown("## 🖼️ Text-to-Image")
+        st.caption("Internship Project")
         st.divider()
 
-        # ----------------------------------------------------
-        # MAIN APPLICATION
-        # ----------------------------------------------------
+        st.markdown('<div class="sidebar-heading">Generation</div>', unsafe_allow_html=True)
+        nav_button("🖼️ Text-to-Image Converter", "converter")
 
         st.markdown(
-            '<div class="sidebar-heading">'
-            'Generation'
-            '</div>',
+            '<div class="sidebar-heading">Research & Documentation</div>',
             unsafe_allow_html=True,
         )
-
-        if st.button(
-            "🖼️ Text-to-Image Converter",
-            width="stretch",
-            type=(
-                "primary"
-                if st.session_state["current_page"]
-                == "converter"
-                else "secondary"
-            ),
-        ):
-
-            st.session_state[
-                "current_page"
-            ] = "converter"
-
-            st.rerun()
-
-        # ----------------------------------------------------
-        # RESEARCH & DOCUMENTATION
-        # ----------------------------------------------------
-
-        st.markdown(
-            '<div class="sidebar-heading">'
-            'Research & Documentation'
-            '</div>',
-            unsafe_allow_html=True,
-        )
-
-        if st.button(
-            "🔍 Attention Explorer",
-            width="stretch",
-            type=(
-                "primary"
-                if st.session_state["current_page"]
-                == "attention"
-                else "secondary"
-            ),
-        ):
-
-            st.session_state[
-                "current_page"
-            ] = "attention"
-
-            st.rerun()
-
-        if st.button(
-            "📘 Project Information",
-            width="stretch",
-            type=(
-                "primary"
-                if st.session_state["current_page"]
-                == "information"
-                else "secondary"
-            ),
-        ):
-
-            st.session_state[
-                "current_page"
-            ] = "information"
-
-            st.rerun()
+        nav_button("🔍 Attention Explorer", "attention")
+        nav_button("📘 Project Information", "information")
 
         st.divider()
+        remaining = MAX_PER_SESSION - st.session_state["call_count"]
+        st.caption(f"Generations left this session: {max(remaining, 0)}")
 
-        # ----------------------------------------------------
-        # SYSTEM STATUS
-        # ----------------------------------------------------
-
-        st.markdown(
-            '<div class="sidebar-heading">'
-            'System Status'
-            '</div>',
-            unsafe_allow_html=True,
-        )
-
-        if service.device.type == "cuda":
-
-            st.success(
-                "GPU ready"
-            )
-
-        else:
-
-            st.warning(
-                "CPU mode"
-            )
-
-        if service.task1_lora_available:
-
-            st.write(
-                "✅ Internship LoRA"
-            )
-
-        else:
-
-            st.write(
-                "⚠️ Internship LoRA unavailable"
-            )
-
-        if service.task6_available:
-
-            st.write(
-                "✅ Research GAN"
-            )
-
-        else:
-
-            st.write(
-                "⚠️ Research GAN unavailable"
-            )
-
-        st.divider()
-
-        if st.button(
-            "Clear Generated Result",
-            width="stretch",
-        ):
-
+        if st.button("Clear Generated Result", width="stretch"):
             clear_generated_result()
-
             st.rerun()
 
 
 # ============================================================
-# TEXT-TO-IMAGE PAGE
+# CONVERTER PAGE
 # ============================================================
 
-def render_converter(
-    service: ModelService,
-):
 
+def render_converter():
+    st.markdown('<div class="app-title">Text-to-Image Converter</div>', unsafe_allow_html=True)
     st.markdown(
-        '<div class="app-title">'
-        'Text-to-Image Converter'
-        '</div>',
+        '<div class="app-subtitle">Describe an idea and transform it into an image.</div>',
         unsafe_allow_html=True,
     )
-
-    st.markdown(
-        '<div class="app-subtitle">'
-        'Describe an idea and transform it into an image.'
-        '</div>',
-        unsafe_allow_html=True,
-    )
-
     st.divider()
 
-    # ========================================================
-    # MODEL
-    # ========================================================
+    st.markdown("### Generation Engine")
+    col_a, col_b = st.columns(2)
+    with col_a:
+        backend = st.radio("Backend", BACKENDS, horizontal=False)
+    with col_b:
+        if backend.startswith("Hugging Face"):
+            model_name = st.selectbox("Model", list(MODEL_OPTIONS.keys()))
+        else:
+            model_name = ""
+            st.caption("Free public service. Quality and speed can vary.")
 
-    st.markdown(
-        "### Generation Model"
-    )
-
-    selected_mode = st.radio(
-        "Generation model",
-        [
-            "Realistic Studio",
-            "Internship Fine-Tuned",
-            "Research Lab",
-        ],
-        horizontal=True,
-    )
-
-    mode, technology, description = (
-        get_mode_configuration(
-            selected_mode
-        )
-    )
-
-    st.info(
-        f"**{technology}** · {description}"
-    )
-
-    # ========================================================
-    # PROMPT
-    # ========================================================
-
-    st.markdown(
-        "### Prompt"
-    )
-
+    st.markdown("### Prompt")
     example_choice = st.selectbox(
         "Example prompts",
-        [
-            "Custom prompt",
-            *EXAMPLE_PROMPTS,
-        ],
+        ["Custom prompt", *EXAMPLE_PROMPTS],
         label_visibility="collapsed",
     )
-
-    if (
-        example_choice
-        == "Custom prompt"
-    ):
-
-        initial_prompt = (
-            st.session_state.get(
-                "prompt_value",
-                DEFAULT_PROMPT,
-            )
-        )
-
-    else:
-
-        initial_prompt = example_choice
-
+    initial_prompt = (
+        st.session_state.get("prompt_value", DEFAULT_PROMPT)
+        if example_choice == "Custom prompt"
+        else example_choice
+    )
     prompt = st.text_area(
         "Describe your image",
         value=initial_prompt,
         height=115,
-        placeholder=(
-            "Example: A cinematic portrait "
-            "of a traveler in the mountains..."
-        ),
+        max_chars=500,
+        placeholder="Example: A cinematic portrait of a traveler in the mountains...",
         label_visibility="collapsed",
     )
+    st.session_state["prompt_value"] = prompt
 
-    st.session_state[
-        "prompt_value"
-    ] = prompt
+    cfg = MODEL_OPTIONS.get(model_name, {"negative": False, "guidance": False, "steps": 0})
+    uses_hf = backend.startswith("Hugging Face")
 
-    # ========================================================
-    # QUALITY CONTROLS
-    # ========================================================
-
-    with st.expander(
-        "⚙️ Quality Controls",
-        expanded=True,
-    ):
-
-        col1, col2 = st.columns(2)
-
-        with col1:
-
+    with st.expander("⚙️ Quality Controls", expanded=False):
+        c1, c2 = st.columns(2)
+        with c1:
             steps = st.slider(
-                "Inference Steps",
-                min_value=25,
-                max_value=50,
-                value=35,
-                step=1,
-                disabled=(
-                    mode == "research"
-                ),
-                help=(
-                    "More steps can improve refinement "
-                    "but increase generation time."
-                ),
+                "Inference Steps", 20, 40, 30, 1,
+                disabled=not uses_hf or cfg["steps"] is not None,
             )
-
-        with col2:
-
+        with c2:
             guidance = st.slider(
-                "Guidance Scale",
-                min_value=5.0,
-                max_value=9.0,
-                value=7.5,
-                step=0.5,
-                disabled=(
-                    mode == "research"
-                ),
-                help=(
-                    "Controls how strongly the image "
-                    "follows the prompt."
-                ),
+                "Guidance Scale", 5.0, 9.0, 7.5, 0.5,
+                disabled=not (uses_hf and cfg["guidance"]),
             )
-
-        seed = st.number_input(
-            "Seed",
-            min_value=0,
-            max_value=2_147_483_647,
-            value=42,
-            step=1,
+        seed = st.number_input("Seed", 0, 2_147_483_647, 42, 1)
+        negative_prompt = st.text_area(
+            "Negative Prompt",
+            value=DEFAULT_NEGATIVE_PROMPT,
+            height=90,
+            disabled=not (uses_hf and cfg["negative"]),
         )
+        if not uses_hf or not (cfg["negative"] or cfg["guidance"]):
+            st.caption("Some controls are disabled because the selected engine does not use them.")
 
-        if mode == "research":
-
-            negative_prompt = ""
-
-            st.caption(
-                "Research Lab uses the trained GAN "
-                "and does not use diffusion settings."
-            )
-
-        else:
-
-            negative_prompt = st.text_area(
-                "Negative Prompt",
-                value=DEFAULT_NEGATIVE_PROMPT,
-                height=90,
-                help=(
-                    "Unwanted visual characteristics "
-                    "to avoid."
-                ),
-            )
-
-            st.markdown(
-                '<div class="quality-note">'
-                'The default quality controls are tuned '
-                'for Stable Diffusion v1.5.'
-                '</div>',
-                unsafe_allow_html=True,
-            )
-
-    # ========================================================
-    # GENERATE
-    # ========================================================
-
-    st.markdown(
-        "### Generate"
-    )
-
-    generate_clicked = st.button(
-        "✨ Generate Image",
-        type="primary",
-        width="stretch",
-    )
-
-    if generate_clicked:
-
+    st.markdown("### Generate")
+    if st.button("✨ Generate Image", type="primary", width="stretch"):
         clean_prompt = prompt.strip()
-
         if not clean_prompt:
-
-            st.warning(
-                "Please enter a prompt before generating."
-            )
-
+            st.warning("Please enter a prompt before generating.")
             return
 
-        # Keep the previous image.
-        previous_image = st.session_state.get(
-            "generated_image"
-        )
-
-        # Placeholder used only while the model is running.
-        previous_preview = st.empty()
-
-        if previous_image is not None:
-
-            show_generating_preview(
-                previous_preview,
-                previous_image,
-            )
-
-        started = time.perf_counter()
-
-        try:
-
-            with st.spinner(
-                "Generating your new image..."
-            ):
-
-                result = service.generate(
-                    prompt=clean_prompt,
-                    mode=mode,
-                    seed=int(seed),
-                    steps=int(steps),
-                    guidance_scale=float(
-                        guidance
-                    ),
-                    negative_prompt=(
-                        negative_prompt.strip()
-                    ),
-                )
-
-            elapsed = (
-                time.perf_counter()
-                - started
-            )
-
-            if not isinstance(
-                result,
-                dict,
-            ):
-
-                raise RuntimeError(
-                    "The generation service returned "
-                    "an invalid result."
-                )
-
-            if "image" not in result:
-
-                raise RuntimeError(
-                    "The generation service returned "
-                    "no image."
-                )
-
-            image = normalize_image(
-                result["image"]
-            )
-
-            # Remove faded old preview.
-            previous_preview.empty()
-
-            # Store the new image.
-            st.session_state[
-                "generated_image"
-            ] = image
-
-            st.session_state[
-                "generation_details"
-            ] = result
-
-            st.session_state[
-                "generation_time"
-            ] = elapsed
-
-            st.session_state[
-                "generation_mode"
-            ] = selected_mode
-
-            st.session_state[
-                "generation_prompt"
-            ] = clean_prompt
-
-            st.success(
-                f"Image generated successfully "
-                f"in {elapsed:.1f} seconds."
-            )
-
-        except torch.cuda.OutOfMemoryError:
-
-            previous_preview.empty()
-
+        wait = COOLDOWN_SECONDS - (time.time() - st.session_state["last_call"])
+        if wait > 0:
+            st.warning(f"Please wait {int(wait) + 1} more seconds before generating again.")
+        elif st.session_state["call_count"] >= MAX_PER_SESSION:
+            st.warning("You reached the generation limit for this session. Please come back later.")
+        else:
+            st.session_state["last_call"] = time.time()
+            started = time.perf_counter()
             try:
-
-                if torch.cuda.is_available():
-
-                    torch.cuda.empty_cache()
-
-            except Exception:
-
-                pass
-
-            st.error(
-                "The GPU ran out of memory. "
-                "Try reducing the inference steps."
-            )
-
-            with st.expander(
-                "Technical Details"
-            ):
-
-                st.code(
-                    traceback.format_exc(),
-                    language="text",
-                )
-
-        except Exception:
-
-            previous_preview.empty()
-
-            st.error(
-                "The image could not be generated."
-            )
-
-            with st.expander(
-                "Technical Details"
-            ):
-
-                st.code(
-                    traceback.format_exc(),
-                    language="text",
-                )
-
-    # ========================================================
-    # RESULT
-    # ========================================================
+                with st.spinner("Generating your image... this can take up to a minute."):
+                    result = cached_generate(
+                        clean_prompt,
+                        negative_prompt.strip(),
+                        int(steps),
+                        float(guidance),
+                        int(seed),
+                        backend,
+                        model_name,
+                    )
+                elapsed = time.perf_counter() - started
+                st.session_state["call_count"] += 1
+                st.session_state["generated_image"] = result["image"]
+                st.session_state["generation_details"] = result
+                st.session_state["generation_time"] = elapsed
+                st.session_state["generation_mode"] = model_name or "Pollinations"
+                st.session_state["generation_prompt"] = clean_prompt
+                st.success(f"Image generated in {elapsed:.1f} seconds.")
+            except GenerationError as exc:
+                st.error(str(exc))
+            except Exception:  # noqa: BLE001
+                st.error("The image could not be generated.")
+                with st.expander("Technical Details"):
+                    st.code(traceback.format_exc(), language="text")
 
     render_result()
 
 
-# ============================================================
-# GENERATED RESULT
-# ============================================================
-
 def render_result():
-
-    if (
-        "generated_image"
-        not in st.session_state
-    ):
-
+    if "generated_image" not in st.session_state:
         return
 
-    image = (
-        st.session_state[
-            "generated_image"
-        ]
-    )
-
-    details = (
-        st.session_state.get(
-            "generation_details",
-            {},
-        )
-    )
-
-    elapsed = (
-        st.session_state.get(
-            "generation_time",
-            0.0,
-        )
-    )
-
-    selected_mode = (
-        st.session_state.get(
-            "generation_mode",
-            "Unknown",
-        )
-    )
-
-    prompt = (
-        st.session_state.get(
-            "generation_prompt",
-            "",
-        )
-    )
+    image = st.session_state["generated_image"]
+    details = st.session_state.get("generation_details", {})
+    elapsed = st.session_state.get("generation_time", 0.0)
 
     st.divider()
-
-    st.markdown(
-        "### Generated Result"
-    )
-
-    image_col, detail_col = st.columns(
-        [2.25, 1],
-        gap="large",
-    )
+    st.markdown("### Generated Result")
+    image_col, detail_col = st.columns([2.25, 1], gap="large")
 
     with image_col:
-
-        st.image(
-            image,
-            caption="Generated Image",
-            width="stretch",
-        )
+        st.image(image, caption="Generated Image", width="stretch")
 
     with detail_col:
-
-        st.markdown(
-            "#### Generation Details"
-        )
-
-        st.markdown(
-            "**Model**"
-        )
-
-        st.write(
-            selected_mode
-        )
-
-        st.markdown(
-            "**Prompt**"
-        )
-
-        st.write(
-            prompt
-        )
-
-        st.markdown(
-            "**Resolution**"
-        )
-
-        st.write(
-            f"{image.size[0]} × {image.size[1]}"
-        )
-
-        if details.get(
-            "seed"
-        ) is not None:
-
-            st.markdown(
-                "**Seed**"
-            )
-
-            st.write(
-                str(
-                    details[
-                        "seed"
-                    ]
-                )
-            )
-
-        if details.get(
-            "steps"
-        ) is not None:
-
-            st.markdown(
-                "**Inference Steps**"
-            )
-
-            st.write(
-                str(
-                    details[
-                        "steps"
-                    ]
-                )
-            )
-
-        if details.get(
-            "guidance_scale"
-        ) is not None:
-
-            st.markdown(
-                "**Guidance**"
-            )
-
-            st.write(
-                str(
-                    details[
-                        "guidance_scale"
-                    ]
-                )
-            )
-
-        st.markdown(
-            "**Device**"
-        )
-
-        st.write(
-            details.get(
-                "device",
-                "Unknown",
-            )
-        )
-
-        st.markdown(
-            "**Generation Time**"
-        )
-
-        st.write(
-            f"{elapsed:.1f} seconds"
-        )
-
-        if details.get(
-            "lora_active",
-            False,
-        ):
-
-            st.success(
-                "LoRA active"
-            )
-
-        if details.get(
-            "embedding_shape"
-        ):
-
-            st.write(
-                "BERT embedding: "
-                + str(
-                    details[
-                        "embedding_shape"
-                    ]
-                )
-            )
-
+        st.markdown("#### Generation Details")
+        st.markdown("**Model**")
+        st.write(st.session_state.get("generation_mode", "Unknown"))
+        st.markdown("**Prompt**")
+        st.write(st.session_state.get("generation_prompt", ""))
+        st.markdown("**Resolution**")
+        st.write(f"{image.size[0]} × {image.size[1]}")
+        if details.get("seed") is not None:
+            st.markdown("**Seed**")
+            st.write(str(details["seed"]))
+        if details.get("steps") is not None:
+            st.markdown("**Inference Steps**")
+            st.write(str(details["steps"]))
+        if details.get("guidance_scale") is not None:
+            st.markdown("**Guidance**")
+            st.write(str(details["guidance_scale"]))
+        st.markdown("**Engine**")
+        st.write(details.get("device", "Unknown"))
+        st.markdown("**Generation Time**")
+        st.write(f"{elapsed:.1f} seconds")
         st.download_button(
-            label="⬇️ Download PNG",
-            data=image_to_png_bytes(
-                image
-            ),
-            file_name=(
-                "text_to_image_result.png"
-            ),
+            "⬇️ Download PNG",
+            data=image_to_png_bytes(image),
+            file_name="text_to_image_result.png",
             mime="image/png",
             width="stretch",
         )
@@ -991,95 +457,39 @@ def render_result():
 # ATTENTION EXPLORER
 # ============================================================
 
+
 def render_attention_explorer():
-
+    st.markdown('<div class="app-title">Attention Explorer</div>', unsafe_allow_html=True)
     st.markdown(
-        '<div class="app-title">'
-        'Attention Explorer'
-        '</div>',
+        '<div class="app-subtitle">Explore the attention experiment and saved comparison artifacts.</div>',
         unsafe_allow_html=True,
     )
-
-    st.markdown(
-        '<div class="app-subtitle">'
-        'Explore the attention experiment and '
-        'saved comparison artifacts.'
-        '</div>',
-        unsafe_allow_html=True,
-    )
-
     st.divider()
 
-    baseline_path = (
-        COMPARISON_DIR
-        / "baseline_generator_losses.npy"
-    )
+    baseline_path = COMPARISON_DIR / "baseline_generator_losses.npy"
+    attention_path = COMPARISON_DIR / "attention_generator_losses.npy"
 
-    attention_path = (
-        COMPARISON_DIR
-        / "attention_generator_losses.npy"
-    )
-
-    if (
-        baseline_path.is_file()
-        and attention_path.is_file()
-    ):
-
+    if baseline_path.is_file() and attention_path.is_file():
         try:
-
-            baseline = np.load(
-                baseline_path
-            )
-
-            attention = np.load(
-                attention_path
-            )
-
-            length = min(
-                len(baseline),
-                len(attention),
-            )
-
+            baseline = np.load(baseline_path)
+            attention = np.load(attention_path)
+            length = min(len(baseline), len(attention))
             chart_df = pd.DataFrame(
                 {
-                    "Baseline Generator": (
-                        baseline[:length]
-                    ),
-                    "Attention Generator": (
-                        attention[:length]
-                    ),
+                    "Baseline Generator": baseline[:length],
+                    "Attention Generator": attention[:length],
                 }
             )
-
-            st.markdown(
-                "### Generator Loss Comparison"
-            )
-
-            st.line_chart(
-                chart_df,
-                width="stretch",
-            )
-
-        except Exception:
-
-            st.warning(
-                "The saved loss files could not "
-                "be displayed."
-            )
-
+            st.markdown("### Generator Loss Comparison")
+            st.line_chart(chart_df, width="stretch")
+        except Exception:  # noqa: BLE001
+            st.warning("The saved loss files could not be displayed.")
     else:
-
-        st.info(
-            "Attention comparison files are not available."
-        )
+        st.info("Attention comparison files are not available in this deployment.")
 
     st.divider()
-
-    st.markdown(
-        "### Experiment Artifacts"
-    )
-
-    artifacts = [
+    st.markdown("### Experiment Artifacts")
+    for filename in [
         "baseline_generator_losses.npy",
         "attention_generator_losses.npy",
         "baseline_discriminator_losses.npy",
@@ -1087,48 +497,21 @@ def render_attention_explorer():
         "baseline_gan_samples.pt",
         "attention_gan_samples.pt",
         "attention_weights.pt",
-    ]
-
-    for filename in artifacts:
-
-        path = (
-            COMPARISON_DIR
-            / filename
-        )
-
-        if path.is_file():
-
-            st.write(
-                f"✅ {filename}"
-            )
-
-        else:
-
-            st.write(
-                f"⚠️ {filename}"
-            )
+    ]:
+        st.write(("✅ " if (COMPARISON_DIR / filename).is_file() else "⚠️ ") + filename)
 
 
 # ============================================================
 # PROJECT INFORMATION
 # ============================================================
 
+
 def render_project_information():
-
+    st.markdown('<div class="app-title">Project Information</div>', unsafe_allow_html=True)
     st.markdown(
-        '<div class="app-title">'
-        'Project Information'
-        '</div>',
+        '<div class="app-subtitle">The internship work behind the application.</div>',
         unsafe_allow_html=True,
     )
-
-    st.markdown(
-        '<div class="app-subtitle">'
-        'The internship work behind the application.'
-        '</div>',
-        unsafe_allow_html=True,
-    )
-
     st.divider()
 
     st.markdown(
@@ -1154,48 +537,13 @@ Attention-based GAN experiment.
 Text → preprocessing → BERT → Conditional GAN → image.
 """
     )
-
     st.divider()
-
-    st.markdown(
-        "### Application Architecture"
-    )
-
-    architecture = pd.DataFrame(
-        {
-            "Mode": [
-                "Realistic Studio",
-                "Internship Fine-Tuned",
-                "Research Lab",
-            ],
-            "Technology": [
-                "Stable Diffusion",
-                "Stable Diffusion + LoRA",
-                "BERT + Conditional GAN",
-            ],
-            "Purpose": [
-                "Realistic image generation",
-                "Demonstrate internship fine-tuning",
-                "Demonstrate the research pipeline",
-            ],
-        }
-    )
-
-    st.table(architecture)
-
-    st.divider()
-
-    st.markdown(
-        "### Model Note"
-    )
-
+    st.markdown("### Public Deployment Note")
     st.write(
-        "Stable Diffusion provides the main realistic "
-        "generation experience. The LoRA pipeline demonstrates "
-        "the custom internship adaptation. The Conditional "
-        "GAN remains the research-focused pipeline because "
-        "it was trained for the internship experiment and "
-        "operates at a lower resolution."
+        "The public version generates images through hosted APIs so it runs on "
+        "free cloud hosting. The LoRA fine-tuned pipeline and the BERT + "
+        "Conditional GAN research pipeline need local model weights and a GPU, "
+        "so they run in the local version of the project."
     )
 
 
@@ -1203,47 +551,22 @@ Text → preprocessing → BERT → Conditional GAN → image.
 # MAIN
 # ============================================================
 
+
 def main():
-
     initialize_session()
+    render_sidebar()
 
-    service = get_model_service()
-
-    render_sidebar(
-        service
-    )
-
-    current_page = (
-        st.session_state[
-            "current_page"
-        ]
-    )
-
-    if current_page == "converter":
-
-        render_converter(
-            service
-        )
-
-    elif current_page == "attention":
-
+    page = st.session_state["current_page"]
+    if page == "converter":
+        render_converter()
+    elif page == "attention":
         render_attention_explorer()
-
-    elif current_page == "information":
-
+    elif page == "information":
         render_project_information()
 
     st.divider()
+    st.caption("Internship Project • Text-to-Image Generation Studio")
 
-    st.caption(
-        "Internship Project • Phase 7 • "
-        "Text-to-Image Generation Studio"
-    )
-
-
-# ============================================================
-# ENTRY POINT
-# ============================================================
 
 if __name__ == "__main__":
     main()
