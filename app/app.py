@@ -72,7 +72,7 @@ MODEL_OPTIONS = {
 
 BACKENDS = [
     "Hugging Face (needs token)",
-    "Pollinations (free, no key)",
+    "Pollinations (needs free key)",
 ]
 
 COOLDOWN_SECONDS = 20       # wait between generations per visitor
@@ -195,18 +195,16 @@ def generate_huggingface(prompt, negative_prompt, steps, guidance, seed, model_c
 
 
 def generate_pollinations(prompt, seed):
-    url = f"https://image.pollinations.ai/prompt/{quote(prompt)}"
-    params = {
-        "width": 768,
-        "height": 768,
-        "seed": int(seed),
-        "nologo": "true",
-        "model": "flux",
-    }
-    headers = {}
     key = get_secret("POLLINATIONS_KEY")
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
+    if not key:
+        raise GenerationError(
+            "Pollinations now needs a free API key. Create one at "
+            "enter.pollinations.ai and add POLLINATIONS_KEY in Secrets."
+        )
+
+    url = f"https://gen.pollinations.ai/image/{quote(prompt)}"
+    params = {"model": "flux", "width": 768, "height": 768, "seed": int(seed)}
+    headers = {"Authorization": f"Bearer {key}"}
 
     last_status = None
     for attempt in range(3):
@@ -218,6 +216,13 @@ def generate_pollinations(prompt, seed):
         last_status = r.status_code
         if r.status_code == 200 and r.headers.get("content-type", "").startswith("image"):
             return Image.open(BytesIO(r.content))
+        if r.status_code == 402:
+            raise GenerationError(
+                "Pollinations has no free credit (pollen) left on this key. "
+                "Wait for the daily free credit or use the Hugging Face backend."
+            )
+        if r.status_code in (401, 403):
+            raise GenerationError("Pollinations rejected the key. Check POLLINATIONS_KEY in Secrets.")
         if r.status_code in (429, 502, 503, 504):
             time.sleep(8 * (attempt + 1))
             continue
@@ -316,7 +321,7 @@ def render_converter():
             model_name = st.selectbox("Model", list(MODEL_OPTIONS.keys()))
         else:
             model_name = ""
-            st.caption("Free public service. Quality and speed can vary.")
+            st.caption("Needs a free key from enter.pollinations.ai in Secrets.")
 
     st.markdown("### Prompt")
     example_choice = st.selectbox(
